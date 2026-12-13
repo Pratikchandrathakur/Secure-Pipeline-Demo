@@ -1,0 +1,4 @@
+# Test code is excluded from SAST; it deliberately exercises the HTTP surface.
+tests/
+dist/
+build/
