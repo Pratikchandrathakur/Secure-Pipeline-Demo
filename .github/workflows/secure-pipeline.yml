@@ -1,0 +1,118 @@
+name: Secure Pipeline
+
+# Shift-left CI/CD: every change is checked for leaked secrets, scanned with
+# SAST, tested, then built and signed. Nothing is signed unless all gates pass.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    name: Secret detection (AuditBot)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install AuditBot from PyPI
+        run: pip install auditbot
+      - name: Scan repository for secrets
+        run: auditbot scan . --format sarif --output auditbot.sarif --fail-on high
+      - name: Upload results to GitHub code scanning
+        if: always() && hashFiles('auditbot.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: auditbot.sarif
+          category: auditbot
+
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Semgrep
+        run: >-
+          semgrep scan
+          --config p/python
+          --config p/security-audit
+          --config p/dockerfile
+          --sarif --output semgrep.sarif
+          --error
+      - name: Upload results to GitHub code scanning
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: pytest -v
+
+  build-and-sign:
+    name: Build & sign artifacts (Cosign keyless)
+    needs: [secrets, sast, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # lets Cosign get a short-lived Sigstore certificate; no keys stored
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Python distribution
+        run: pip install build && python -m build
+      - name: Build container image
+        run: docker build -t secure-pipeline-demo:${{ github.sha }} .
+      - name: Smoke-test container
+        run: |
+          docker run -d --name demo -p 8080:8080 secure-pipeline-demo:${{ github.sha }}
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8080/health && exit 0; sleep 1; done
+          docker logs demo; exit 1
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign artifacts
+        if: github.event_name != 'pull_request'
+        run: |
+          for f in dist/*; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+      - name: Verify signatures
+        if: github.event_name != 'pull_request'
+        run: |
+          for f in dist/*.whl dist/*.tar.gz; do
+            cosign verify-blob "$f" \
+              --bundle "$f.sigstore.json" \
+              --certificate-identity-regexp "^https://github.com/${{ github.repository }}/" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-dist
+          path: dist/
