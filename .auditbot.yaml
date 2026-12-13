@@ -1,0 +1,17 @@
+version: 1
+fail_on: high
+
+protected_paths:
+  - ".env"
+  - ".env.*"
+  - "!.env.example"
+  - "*.pem"
+  - "*.key"
+  - "*credentials*.json"
+
+ignore_paths:
+  - ".git/**"
+  - ".venv/**"
+  - "__pycache__/**"
+  - "dist/**"
+  - "build/**"
